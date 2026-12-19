@@ -8,6 +8,8 @@
 
 Discord Phoenix is Discord's next-generation desktop client. Right now it is early access for Nitro subscribers and will become available to everyone later. **Discord Phoenix Patcher** unlocks Phoenix for any Discord user on Windows, macOS, and Linux, so you can use the official Phoenix client right now.
 
+[![Discord Phoenix Patcher](assets/showcase.png)](https://github.com/user-attachments/assets/47b02677-5e4c-49f9-bdf7-f94bbbec1395)
+
 https://github.com/user-attachments/assets/47b02677-5e4c-49f9-bdf7-f94bbbec1395
 
 **Phoenix showcase** — 25.8s, 1080p60. [Download the MP4](assets/showcase.mp4)
