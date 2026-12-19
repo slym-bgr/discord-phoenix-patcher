@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/47b02677-5e4c-49f9-bdf7-f94bbbec1395
+
 # Discord Phoenix Patcher
 
 [![Release](https://github.com/slym-bgr/discord-phoenix-patcher/actions/workflows/release.yml/badge.svg)](https://github.com/slym-bgr/discord-phoenix-patcher/actions/workflows/release.yml)
