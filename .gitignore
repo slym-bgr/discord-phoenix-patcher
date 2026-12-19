@@ -1,0 +1,70 @@
+# ---------------------------------------------------------------------------
+# Discord Phoenix Patcher — ignore rules
+# Tracked: source, Cargo.toml, Cargo.lock, README.md, LICENSE, .env.example,
+#          assets/, .github/
+# Everything else stays on the machine that built it.
+# ---------------------------------------------------------------------------
+
+# --- Rust build output ------------------------------------------------------
+/target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.d
+
+# --- Built binaries (published through GitHub Releases, never committed) ---
+/*.exe
+/dist/
+/build/
+*.msi
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+
+# --- Local-only working material --------------------------------------------
+/archive/
+/backup/
+/.agents/
+/fixtures/
+/tmp/
+*.orig
+*.bak
+*.part
+*.distro
+*.stage
+
+# --- Secrets & machine-local configuration ----------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+
+# --- Python / caches --------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.cache/
+*.log
+
+# --- Editors & IDEs ---------------------------------------------------------
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+
+# --- Operating systems ------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
+*.tmp

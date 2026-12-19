@@ -1,0 +1,151 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: discord-phoenix-patcher-windows-x64
+            bin: discord-phoenix-patcher.exe
+            test: true
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: discord-phoenix-patcher-linux-x64
+            bin: discord-phoenix-patcher
+            test: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: discord-phoenix-patcher-macos-arm64
+            bin: discord-phoenix-patcher
+            test: true
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: discord-phoenix-patcher-macos-x64
+            bin: discord-phoenix-patcher
+            test: false
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xkb-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan1
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-cargo-
+
+      - name: Test
+        if: matrix.test
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build release
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/${{ matrix.target }}/release/${{ matrix.bin }}
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: discord-phoenix-patcher-*
+          path: artifacts
+
+      - name: Assemble assets and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp artifacts/discord-phoenix-patcher-windows-x64/discord-phoenix-patcher.exe \
+             dist/discord-phoenix-patcher-windows-x64.exe
+          cp artifacts/discord-phoenix-patcher-linux-x64/discord-phoenix-patcher \
+             dist/discord-phoenix-patcher-linux-x64
+          cp artifacts/discord-phoenix-patcher-macos-arm64/discord-phoenix-patcher \
+             dist/discord-phoenix-patcher-macos-arm64
+          cp artifacts/discord-phoenix-patcher-macos-x64/discord-phoenix-patcher \
+             dist/discord-phoenix-patcher-macos-x64
+          chmod +x dist/discord-phoenix-patcher-linux-x64 \
+                   dist/discord-phoenix-patcher-macos-arm64 \
+                   dist/discord-phoenix-patcher-macos-x64
+          cd dist
+          sha256sum discord-phoenix-patcher-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Discord Phoenix Patcher $GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag
