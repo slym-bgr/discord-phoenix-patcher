@@ -1,6 +1,6 @@
 [package]
 name = "discord-phoenix-patcher"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Desktop client manager and patcher for the Phoenix client on Windows, macOS and Linux"
 license = "MIT"

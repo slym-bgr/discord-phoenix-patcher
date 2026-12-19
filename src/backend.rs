@@ -3,6 +3,7 @@
 // provisioning, process detection and launching.
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -15,13 +16,102 @@ use crate::platform;
 
 pub use crate::platform::SessionInfo;
 
-// Phoenix 2.0.101989 startup-check predicate (sub_1508C426C).
+// Phoenix 2.0.101989 startup-check predicate (sub_1508C426C). The VA below is
+// the reference build location and the legacy fallback; patching normally
+// locates the function by byte signature so rebuilds that move it still work.
 pub const TARGET_VA: u64 = 0x1508C426C;
 
 const ORIGINAL_PREFIX: [u8; 16] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78,
 ];
 const PATCH_RETURN_1: [u8; 3] = [0xb0, 0x01, 0xc3];
+
+const SECTION_EXECUTE: u32 = 0x2000_0000;
+const SCAN_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SIGNATURE_CANDIDATES: usize = 8;
+
+/// One masked byte window of the startup-check function. Windows begin at or
+/// after offset 3 so they match both the original and the patched entry, while
+/// bytes holding rel32/RIP-relative operands are wildcarded.
+struct GateSignature {
+    /// Byte offset of the window relative to the function entry.
+    offset: u64,
+    bytes: &'static [u8],
+    /// Indices inside `bytes` that hold build-specific displacements.
+    wildcards: &'static [u16],
+}
+
+const GATE_SIGNATURES: [GateSignature; 6] = [
+    GateSignature { offset: 0x3, bytes: &SIG0_BYTES, wildcards: &SIG0_WILD },
+    GateSignature { offset: 0x40, bytes: &SIG1_BYTES, wildcards: &SIG1_WILD },
+    GateSignature { offset: 0x80, bytes: &SIG2_BYTES, wildcards: &SIG2_WILD },
+    GateSignature { offset: 0xc0, bytes: &SIG3_BYTES, wildcards: &SIG3_WILD },
+    GateSignature { offset: 0x100, bytes: &SIG4_BYTES, wildcards: &SIG4_WILD },
+    GateSignature { offset: 0x140, bytes: &SIG5_BYTES, wildcards: &SIG5_WILD },
+];
+
+// Each window is unique across the reference .text section even with its
+// displacement bytes masked.
+
+// window 0: func+0x3, len 96, wildcards 8
+const SIG0_BYTES: [u8; 96] = [
+    0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78, 0xb0, 0x02, 0x83,
+    0xb9, 0x70, 0x38, 0x00, 0x00, 0x02, 0x0f, 0x84, 0x6c, 0x01, 0x00, 0x00, 0x48, 0x89, 0xcf, 0x48,
+    0x83, 0xb9, 0xe0, 0xbb, 0x00, 0x00, 0xff, 0x0f, 0x84, 0x5b, 0x01, 0x00, 0x00, 0x80, 0xbf, 0x45,
+    0x0d, 0x00, 0x00, 0x00, 0x0f, 0x85, 0x4e, 0x01, 0x00, 0x00, 0x80, 0xbf, 0x20, 0x20, 0x00, 0x00,
+    0x01, 0x0f, 0x85, 0x41, 0x01, 0x00, 0x00, 0x44, 0x8a, 0xaf, 0x26, 0xc4, 0x00, 0x00, 0x48, 0x8d,
+    0x05, 0xd4, 0xc7, 0xef, 0x08, 0x4c, 0x8d, 0x3d, 0x15, 0xc7, 0xef, 0x08, 0x45, 0x84, 0xed, 0x4c,
+];
+const SIG0_WILD: [u16; 8] = [81, 82, 83, 84, 88, 89, 90, 91];
+
+// window 1: func+0x40, len 64, wildcards 16
+const SIG1_BYTES: [u8; 64] = [
+    0x20, 0x00, 0x00, 0x01, 0x0f, 0x85, 0x41, 0x01, 0x00, 0x00, 0x44, 0x8a, 0xaf, 0x26, 0xc4, 0x00,
+    0x00, 0x48, 0x8d, 0x05, 0xd4, 0xc7, 0xef, 0x08, 0x4c, 0x8d, 0x3d, 0x15, 0xc7, 0xef, 0x08, 0x45,
+    0x84, 0xed, 0x4c, 0x89, 0xfe, 0x48, 0x0f, 0x45, 0xf0, 0x48, 0x8d, 0x05, 0x44, 0xc7, 0xef, 0x08,
+    0x4c, 0x8d, 0x25, 0x85, 0xc6, 0xef, 0x08, 0x4c, 0x89, 0xe3, 0x48, 0x0f, 0x45, 0xd8, 0x4c, 0x8d,
+];
+const SIG1_WILD: [u16; 16] = [20, 21, 22, 23, 27, 28, 29, 30, 44, 45, 46, 47, 51, 52, 53, 54];
+
+// window 2: func+0x80, len 64, wildcards 12
+const SIG2_BYTES: [u8; 64] = [
+    0x74, 0x24, 0x28, 0x4c, 0x89, 0xf1, 0x48, 0x89, 0xfa, 0x49, 0x89, 0xd8, 0xe8, 0x54, 0x1c, 0xfa,
+    0xff, 0x40, 0xb5, 0x02, 0x41, 0x83, 0x3e, 0x02, 0x74, 0x4a, 0x48, 0x8b, 0x44, 0x24, 0x48, 0x4c,
+    0x8d, 0x44, 0x24, 0x20, 0x49, 0x89, 0x00, 0x48, 0x8d, 0x0d, 0x76, 0x83, 0xef, 0x08, 0xba, 0x01,
+    0x00, 0x00, 0x00, 0xe8, 0xb1, 0x8a, 0xc0, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x14, 0x45, 0x84, 0xed,
+];
+const SIG2_WILD: [u16; 12] = [13, 14, 15, 16, 42, 43, 44, 45, 52, 53, 54, 55];
+
+// window 3: func+0xc0, len 64, wildcards 8
+const SIG3_BYTES: [u8; 64] = [
+    0x48, 0x8d, 0x05, 0xed, 0xc6, 0xef, 0x08, 0x4c, 0x0f, 0x45, 0xe0, 0x49, 0x83, 0xc4, 0x38, 0xeb,
+    0x0f, 0x48, 0x89, 0xd1, 0x48, 0x85, 0xd2, 0x0f, 0x85, 0xbf, 0x00, 0x00, 0x00, 0x4c, 0x8b, 0x23,
+    0x41, 0x8a, 0x2c, 0x24, 0x48, 0x8d, 0x5c, 0x24, 0x28, 0x48, 0x89, 0xd9, 0x48, 0x89, 0xfa, 0x49,
+    0x89, 0xf0, 0xe8, 0x87, 0x1b, 0xfa, 0xff, 0x83, 0x3b, 0x02, 0x75, 0x0d, 0xb0, 0x02, 0x40, 0x80,
+];
+const SIG3_WILD: [u16; 8] = [3, 4, 5, 6, 51, 52, 53, 54];
+
+// window 4: func+0x100, len 64, wildcards 12
+const SIG4_BYTES: [u8; 64] = [
+    0xfd, 0x02, 0x75, 0x77, 0xe9, 0x82, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x44, 0x24, 0x48, 0x48, 0x8d,
+    0x15, 0xff, 0xc6, 0xef, 0x08, 0x48, 0x8d, 0x0d, 0x48, 0xc6, 0xef, 0x08, 0x45, 0x84, 0xed, 0x48,
+    0x0f, 0x45, 0xca, 0x41, 0x0f, 0xb6, 0xfd, 0x48, 0x83, 0xcf, 0x02, 0x4c, 0x8d, 0x44, 0x24, 0x20,
+    0x49, 0x89, 0x00, 0x48, 0x89, 0xfa, 0xe8, 0x2e, 0x8a, 0xc0, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x14,
+];
+const SIG4_WILD: [u16; 12] = [17, 18, 19, 20, 24, 25, 26, 27, 55, 56, 57, 58];
+
+// window 5: func+0x140, len 126, wildcards 16
+const SIG5_BYTES: [u8; 126] = [
+    0x45, 0x84, 0xed, 0x48, 0x8d, 0x05, 0xe2, 0xc6, 0xef, 0x08, 0x4c, 0x0f, 0x45, 0xf8, 0x49, 0x83,
+    0xc7, 0x38, 0xeb, 0x0b, 0x48, 0x39, 0xfa, 0x73, 0x51, 0x48, 0x03, 0x16, 0x49, 0x89, 0xd7, 0x31,
+    0xc9, 0x41, 0x80, 0x3f, 0x01, 0x0f, 0x94, 0xc1, 0x40, 0x80, 0xfd, 0x02, 0x40, 0x0f, 0xb6, 0xed,
+    0x0f, 0x44, 0xe9, 0xb8, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1, 0x89, 0xe9, 0x40, 0x08, 0xc5,
+    0x3c, 0x02, 0xb0, 0x02, 0x75, 0xf5, 0x80, 0xe1, 0x01, 0x89, 0xc8, 0x48, 0x83, 0xc4, 0x78, 0x5b,
+    0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3, 0x4c, 0x8d, 0x05, 0xf1,
+    0xb1, 0xf1, 0x08, 0xba, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0d, 0x4c, 0x8d, 0x05, 0xe3, 0xb1, 0xf1,
+    0x08, 0x48, 0x89, 0xd1, 0x48, 0x89, 0xfa, 0xe8, 0x88, 0x44, 0x60, 0x03, 0x0f, 0x0b,
+];
+const SIG5_WILD: [u16; 16] = [6, 7, 8, 9, 95, 96, 97, 98, 109, 110, 111, 112, 120, 121, 122, 123];
 
 #[derive(Clone, Debug)]
 pub struct Env {
@@ -74,6 +164,13 @@ pub struct Section {
     pub vaddr: u32,
     pub rsize: u32,
     pub roff: u32,
+    pub characteristics: u32,
+}
+
+impl Section {
+    fn is_executable(&self) -> bool {
+        self.characteristics & SECTION_EXECUTE != 0
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +225,7 @@ impl PEInfo {
                 vaddr: u32::from_le_bytes(sh[12..16].try_into().unwrap()),
                 rsize: u32::from_le_bytes(sh[16..20].try_into().unwrap()),
                 roff: u32::from_le_bytes(sh[20..24].try_into().unwrap()),
+                characteristics: u32::from_le_bytes(sh[36..40].try_into().unwrap()),
             });
         }
         Ok(Self {
@@ -176,7 +274,9 @@ pub fn classify(head: &[u8]) -> Gate {
     if head.len() >= ORIGINAL_PREFIX.len() && head[..ORIGINAL_PREFIX.len()] == ORIGINAL_PREFIX {
         return Gate::Original;
     }
-    if head.len() >= 3 {
+    // A patched entry replaces only the first 3 bytes; the remaining prologue
+    // bytes must still match so stray tiny functions are never classified.
+    if head.len() >= ORIGINAL_PREFIX.len() && head[3..ORIGINAL_PREFIX.len()] == ORIGINAL_PREFIX[3..] {
         match &head[..3] {
             [0x31, 0xc0, 0xc3] => return Gate::Patched(0),
             [0xb0, 0x01, 0xc3] => return Gate::Patched(1),
@@ -187,9 +287,180 @@ pub fn classify(head: &[u8]) -> Gate {
     Gate::Unknown
 }
 
+fn signature_anchor(sig: &GateSignature) -> (usize, &'static [u8]) {
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut i = 0usize;
+    while i < sig.bytes.len() {
+        if sig.wildcards.contains(&(i as u16)) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < sig.bytes.len() && !sig.wildcards.contains(&(i as u16)) {
+            i += 1;
+        }
+        if i - start > best_len {
+            best_start = start;
+            best_len = i - start;
+        }
+    }
+    (best_start, &sig.bytes[best_start..best_start + best_len])
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - needle.len();
+    for i in 0..=limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn signature_matches(window: &[u8], sig: &GateSignature) -> bool {
+    sig.bytes
+        .iter()
+        .enumerate()
+        .all(|(i, &expected)| sig.wildcards.contains(&(i as u16)) || window[i] == expected)
+}
+
+fn find_signature_hits(chunk: &[u8], sig: &GateSignature, hits: &mut impl FnMut(usize)) {
+    if chunk.len() < sig.bytes.len() {
+        return;
+    }
+    let (anchor_pos, anchor) = signature_anchor(sig);
+    let limit = chunk.len() - sig.bytes.len();
+    let mut search = 0usize;
+    while search <= limit + anchor_pos {
+        let Some(found) = find_subslice(&chunk[search..], anchor) else {
+            break;
+        };
+        let at = search + found;
+        if at < anchor_pos {
+            search = at + 1;
+            continue;
+        }
+        let start = at - anchor_pos;
+        if start > limit {
+            break;
+        }
+        if signature_matches(&chunk[start..start + sig.bytes.len()], sig) {
+            hits(start);
+        }
+        search = at + 1;
+    }
+}
+
+/// Return candidate function entry VAs for one signature window across every
+/// executable section, reading the image in bounded chunks.
+fn signature_sites(exe: &Path, pe: &PEInfo, sig: &GateSignature) -> Result<Vec<u64>, String> {
+    let mut file = File::open(exe).map_err(|e| format!("cannot open {}: {e}", exe.display()))?;
+    let mut sites = BTreeSet::new();
+    let overlap = sig.bytes.len().saturating_sub(1);
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk: Vec<u8> = Vec::new();
+    for section in pe.sections.iter().filter(|s| s.is_executable()) {
+        let size = section.rsize as u64;
+        if size == 0 {
+            continue;
+        }
+        let mut cursor: u64 = 0;
+        carry.clear();
+        while cursor < size {
+            let new_len = (size - cursor).min(SCAN_CHUNK_BYTES as u64) as usize;
+            let carry_len = carry.len();
+            chunk.clear();
+            chunk.extend_from_slice(&carry);
+            chunk.resize(carry_len + new_len, 0);
+            file.seek(SeekFrom::Start(section.roff as u64 + cursor))
+                .map_err(|e| format!("cannot seek {}: {e}", exe.display()))?;
+            file.read_exact(&mut chunk[carry_len..])
+                .map_err(|e| format!("cannot read {}: {e}", exe.display()))?;
+            let chunk_base = cursor - carry_len as u64;
+            let mut hits = Vec::new();
+            find_signature_hits(&chunk, sig, &mut |idx| hits.push(idx));
+            for idx in hits {
+                let Some(window_rel) = chunk_base.checked_add(idx as u64) else {
+                    continue;
+                };
+                let Some(site_rel) = window_rel.checked_sub(sig.offset) else {
+                    continue;
+                };
+                if site_rel >= size {
+                    continue;
+                }
+                sites.insert(pe.image_base + section.vaddr as u64 + site_rel);
+                if sites.len() > MAX_SIGNATURE_CANDIDATES {
+                    return Ok(sites.into_iter().collect());
+                }
+            }
+            cursor += new_len as u64;
+            if cursor >= size {
+                break;
+            }
+            let keep = overlap.min(chunk.len());
+            carry.clear();
+            carry.extend_from_slice(&chunk[chunk.len() - keep..]);
+        }
+    }
+    Ok(sites.into_iter().collect())
+}
+
+fn read_gate_site(exe: &Path, pe: &PEInfo, va: u64) -> Result<(u64, [u8; 16]), String> {
+    let off = pe.va_to_offset(va)?;
+    let head = read_head(exe, off)?;
+    Ok((off, head))
+}
+
+/// Find the startup-check entry: try each masked signature window, prefer a
+/// unique classified (original/patched) candidate, then a unique unclassified
+/// candidate, then fall back to the reference VA from the original build.
+fn locate_gate_site(exe: &Path, pe: &PEInfo) -> Result<(u64, u64, [u8; 16]), String> {
+    for sig in &GATE_SIGNATURES {
+        let mut candidates = Vec::new();
+        for va in signature_sites(exe, pe, sig)? {
+            let (off, head) = read_gate_site(exe, pe, va)?;
+            candidates.push((va, off, head));
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let known: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, head))| matches!(classify(head), Gate::Original | Gate::Patched(_)))
+            .map(|(i, _)| i)
+            .collect();
+        if known.len() == 1 {
+            let (va, off, head) = candidates[known[0]];
+            return Ok((va, off, head));
+        }
+        if known.is_empty() && candidates.len() == 1 {
+            let (va, off, head) = candidates[0];
+            return Ok((va, off, head));
+        }
+        // Ambiguous for this window; try the next one.
+    }
+    if let Ok((off, head)) = read_gate_site(exe, pe, TARGET_VA) {
+        if matches!(classify(&head), Gate::Original | Gate::Patched(_)) {
+            return Ok((TARGET_VA, off, head));
+        }
+    }
+    Err(format!("startup check signature not found in {}", exe.display()))
+}
+
 #[derive(Clone, Debug)]
 pub struct PatchState {
     pub gate: Gate,
+    pub gate_va: u64,
     pub gate_offset: u64,
     pub head: [u8; 16],
 }
@@ -199,16 +470,17 @@ pub fn read_patch_state(exe: &Path) -> Result<PatchState, String> {
         platform::validate_client_file(exe)?;
         return Ok(PatchState {
             gate: Gate::Native,
+            gate_va: 0,
             gate_offset: 0,
             head: [0u8; 16],
         });
     }
     let pe = PEInfo::from_file(exe)?;
-    let off = pe.va_to_offset(TARGET_VA)?;
-    let head = read_head(exe, off)?;
+    let (gate_va, gate_offset, head) = locate_gate_site(exe, &pe)?;
     Ok(PatchState {
         gate: classify(&head),
-        gate_offset: off,
+        gate_va,
+        gate_offset,
         head,
     })
 }
@@ -371,6 +643,7 @@ pub fn read_manifest_sha(manifest_path: &Path) -> Option<String> {
 fn ensure_backup(
     env: &Env,
     exe: &Path,
+    site_va: u64,
     head: &[u8; 16],
     lines: &mut Vec<String>,
     progress: &mut dyn FnMut(f32),
@@ -382,7 +655,7 @@ fn ensure_backup(
     }
     if head[..ORIGINAL_PREFIX.len()] != ORIGINAL_PREFIX {
         return Err(format!(
-            "refusing to create backup: bytes at {TARGET_VA:#x} are {}, expected original prologue {}",
+            "refusing to create backup: bytes at {site_va:#x} are {}, expected original prologue {}",
             hex(head),
             hex(&ORIGINAL_PREFIX)
         ));
@@ -511,9 +784,9 @@ pub fn patch_phoenix_with_progress(
         Gate::Original => {
             if orig.is_file() {
                 progress(0.25, "Using existing backup…".to_string());
-                ensure_backup(env, &exe, &state.head, lines, &mut |_| {})?;
+                ensure_backup(env, &exe, state.gate_va, &state.head, lines, &mut |_| {})?;
             } else {
-                ensure_backup(env, &exe, &state.head, lines, &mut |fraction| {
+                ensure_backup(env, &exe, state.gate_va, &state.head, lines, &mut |fraction| {
                     let pct = (fraction * 100.0).round() as u32;
                     progress(
                         0.06 + 0.62 * fraction.clamp(0.0, 1.0),
@@ -557,7 +830,8 @@ pub fn patch_phoenix_with_progress(
             });
         }
         lines.push(format!(
-            "[+] patched startup check at VA {TARGET_VA:#x} (file offset {off:#x})"
+            "[+] patched startup check at VA {:#x} (file offset {off:#x})",
+            state.gate_va
         ));
         lines.push(format!("[+] new bytes: {}  -> now returns 1", hex(&PATCH_RETURN_1)));
     }
@@ -1654,7 +1928,7 @@ pub fn friendly_error(raw: &str) -> String {
         "Legacy install not found".to_string()
     } else if lower.contains("launch legacy failed") {
         "Could not launch Legacy".to_string()
-    } else if lower.contains("unexpected bytes") {
+    } else if lower.contains("unexpected bytes") || lower.contains("signature not found") {
         "Unrecognized client version".to_string()
     } else if lower.contains("no backup found") {
         "Backup missing — cannot restore".to_string()
@@ -1690,6 +1964,40 @@ mod tests {
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
+    // Reconstructed body of the reference startup-check function from offset
+    // 16 through the final byte (446 bytes total).
+    const GATE_TAIL: [u8; 430] = [
+        0xb0, 0x02, 0x83, 0xb9, 0x70, 0x38, 0x00, 0x00, 0x02, 0x0f, 0x84, 0x6c, 0x01, 0x00, 0x00, 0x48,
+        0x89, 0xcf, 0x48, 0x83, 0xb9, 0xe0, 0xbb, 0x00, 0x00, 0xff, 0x0f, 0x84, 0x5b, 0x01, 0x00, 0x00,
+        0x80, 0xbf, 0x45, 0x0d, 0x00, 0x00, 0x00, 0x0f, 0x85, 0x4e, 0x01, 0x00, 0x00, 0x80, 0xbf, 0x20,
+        0x20, 0x00, 0x00, 0x01, 0x0f, 0x85, 0x41, 0x01, 0x00, 0x00, 0x44, 0x8a, 0xaf, 0x26, 0xc4, 0x00,
+        0x00, 0x48, 0x8d, 0x05, 0xd4, 0xc7, 0xef, 0x08, 0x4c, 0x8d, 0x3d, 0x15, 0xc7, 0xef, 0x08, 0x45,
+        0x84, 0xed, 0x4c, 0x89, 0xfe, 0x48, 0x0f, 0x45, 0xf0, 0x48, 0x8d, 0x05, 0x44, 0xc7, 0xef, 0x08,
+        0x4c, 0x8d, 0x25, 0x85, 0xc6, 0xef, 0x08, 0x4c, 0x89, 0xe3, 0x48, 0x0f, 0x45, 0xd8, 0x4c, 0x8d,
+        0x74, 0x24, 0x28, 0x4c, 0x89, 0xf1, 0x48, 0x89, 0xfa, 0x49, 0x89, 0xd8, 0xe8, 0x54, 0x1c, 0xfa,
+        0xff, 0x40, 0xb5, 0x02, 0x41, 0x83, 0x3e, 0x02, 0x74, 0x4a, 0x48, 0x8b, 0x44, 0x24, 0x48, 0x4c,
+        0x8d, 0x44, 0x24, 0x20, 0x49, 0x89, 0x00, 0x48, 0x8d, 0x0d, 0x76, 0x83, 0xef, 0x08, 0xba, 0x01,
+        0x00, 0x00, 0x00, 0xe8, 0xb1, 0x8a, 0xc0, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x14, 0x45, 0x84, 0xed,
+        0x48, 0x8d, 0x05, 0xed, 0xc6, 0xef, 0x08, 0x4c, 0x0f, 0x45, 0xe0, 0x49, 0x83, 0xc4, 0x38, 0xeb,
+        0x0f, 0x48, 0x89, 0xd1, 0x48, 0x85, 0xd2, 0x0f, 0x85, 0xbf, 0x00, 0x00, 0x00, 0x4c, 0x8b, 0x23,
+        0x41, 0x8a, 0x2c, 0x24, 0x48, 0x8d, 0x5c, 0x24, 0x28, 0x48, 0x89, 0xd9, 0x48, 0x89, 0xfa, 0x49,
+        0x89, 0xf0, 0xe8, 0x87, 0x1b, 0xfa, 0xff, 0x83, 0x3b, 0x02, 0x75, 0x0d, 0xb0, 0x02, 0x40, 0x80,
+        0xfd, 0x02, 0x75, 0x77, 0xe9, 0x82, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x44, 0x24, 0x48, 0x48, 0x8d,
+        0x15, 0xff, 0xc6, 0xef, 0x08, 0x48, 0x8d, 0x0d, 0x48, 0xc6, 0xef, 0x08, 0x45, 0x84, 0xed, 0x48,
+        0x0f, 0x45, 0xca, 0x41, 0x0f, 0xb6, 0xfd, 0x48, 0x83, 0xcf, 0x02, 0x4c, 0x8d, 0x44, 0x24, 0x20,
+        0x49, 0x89, 0x00, 0x48, 0x89, 0xfa, 0xe8, 0x2e, 0x8a, 0xc0, 0xff, 0x48, 0x85, 0xc0, 0x74, 0x14,
+        0x45, 0x84, 0xed, 0x48, 0x8d, 0x05, 0xe2, 0xc6, 0xef, 0x08, 0x4c, 0x0f, 0x45, 0xf8, 0x49, 0x83,
+        0xc7, 0x38, 0xeb, 0x0b, 0x48, 0x39, 0xfa, 0x73, 0x51, 0x48, 0x03, 0x16, 0x49, 0x89, 0xd7, 0x31,
+        0xc9, 0x41, 0x80, 0x3f, 0x01, 0x0f, 0x94, 0xc1, 0x40, 0x80, 0xfd, 0x02, 0x40, 0x0f, 0xb6, 0xed,
+        0x0f, 0x44, 0xe9, 0xb8, 0x02, 0x00, 0x00, 0x00, 0x0f, 0x45, 0xc1, 0x89, 0xe9, 0x40, 0x08, 0xc5,
+        0x3c, 0x02, 0xb0, 0x02, 0x75, 0xf5, 0x80, 0xe1, 0x01, 0x89, 0xc8, 0x48, 0x83, 0xc4, 0x78, 0x5b,
+        0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3, 0x4c, 0x8d, 0x05, 0xf1,
+        0xb1, 0xf1, 0x08, 0xba, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0d, 0x4c, 0x8d, 0x05, 0xe3, 0xb1, 0xf1,
+        0x08, 0x48, 0x89, 0xd1, 0x48, 0x89, 0xfa, 0xe8, 0x88, 0x44, 0x60, 0x03, 0x0f, 0x0b,
+    ];
+
+    const GATE_LEN: usize = ORIGINAL_PREFIX.len() + GATE_TAIL.len();
+
     #[cfg(target_os = "windows")]
     fn synthetic_pe() -> Vec<u8> {
         // Choose image base so TARGET_VA maps to RVA 0x426C.
@@ -1712,8 +2020,10 @@ mod tests {
         file[sh + 12..sh + 16].copy_from_slice(&0x4000u32.to_le_bytes());
         file[sh + 16..sh + 20].copy_from_slice(&0x1000u32.to_le_bytes());
         file[sh + 20..sh + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        file[sh + 36..sh + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
         let off = 0x400 + (0x426C - 0x4000);
         file[off..off + ORIGINAL_PREFIX.len()].copy_from_slice(&ORIGINAL_PREFIX);
+        file[off + ORIGINAL_PREFIX.len()..off + GATE_LEN].copy_from_slice(&GATE_TAIL);
         file
     }
 
@@ -1800,7 +2110,105 @@ mod tests {
         assert_eq!(pe.va_to_offset(TARGET_VA).unwrap(), 0x66c);
         let state = read_patch_state(&exe).unwrap();
         assert_eq!(state.gate, Gate::Original);
+        assert_eq!(state.gate_va, TARGET_VA);
         assert_eq!(state.gate_offset, 0x66c);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn relocated_gate_found_by_signature() {
+        let (root, env, exe) = setup();
+        let image_base = TARGET_VA - 0x426C;
+        let moved_rva: u64 = 0x4500;
+        let moved_va = image_base + moved_rva;
+        let moved_off = 0x400 + (moved_rva - 0x4000);
+
+        // Move the full body, blank the legacy site, and flip every wildcarded
+        // displacement byte to prove masked signatures still find it.
+        let mut file = fs::read(&exe).unwrap();
+        let legacy_off = 0x66c;
+        file[legacy_off..legacy_off + GATE_LEN].fill(0);
+        let mut gate = Vec::with_capacity(GATE_LEN);
+        gate.extend_from_slice(&ORIGINAL_PREFIX);
+        gate.extend_from_slice(&GATE_TAIL);
+        let mut wildcard_positions = BTreeSet::new();
+        for sig in &GATE_SIGNATURES {
+            for &w in sig.wildcards {
+                wildcard_positions.insert(sig.offset as usize + w as usize);
+            }
+        }
+        for pos in wildcard_positions {
+            gate[pos] ^= 0x5a;
+        }
+        file[moved_off as usize..moved_off as usize + GATE_LEN].copy_from_slice(&gate);
+        fs::write(&exe, file).unwrap();
+
+        let state = read_patch_state(&exe).unwrap();
+        assert_eq!(state.gate, Gate::Original);
+        assert_eq!(state.gate_va, moved_va);
+        assert_eq!(state.gate_offset, moved_off);
+
+        let original_sha = sha256_file(&exe).unwrap();
+        let out = switch_to_phoenix(&env);
+        assert!(out.ok, "lines: {:?}", out.lines);
+        assert!(
+            out.lines
+                .iter()
+                .any(|l| l.contains(&format!("patched startup check at VA {moved_va:#x}"))),
+            "lines: {:?}",
+            out.lines
+        );
+        let state = read_patch_state(&exe).unwrap();
+        assert_eq!(state.gate, Gate::Patched(1));
+        assert_eq!(state.gate_va, moved_va);
+        assert_eq!(state.gate_offset, moved_off);
+        let (orig, manifest) = backup_paths(&env, &exe);
+        assert!(orig.is_file());
+        assert_eq!(read_manifest_sha(&manifest).unwrap(), original_sha);
+
+        let back = switch_to_original(&env);
+        assert!(back.ok, "lines: {:?}", back.lines);
+        assert_eq!(sha256_file(&exe).unwrap(), original_sha);
+        assert_eq!(read_patch_state(&exe).unwrap().gate, Gate::Original);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn legacy_target_va_fallback_without_signatures() {
+        let (root, env, exe) = setup();
+        let legacy_off = 0x66c;
+        let mut file = fs::read(&exe).unwrap();
+        // Keep only the original prologue at the reference VA so every
+        // signature window is gone.
+        file[legacy_off + ORIGINAL_PREFIX.len()..legacy_off + GATE_LEN].fill(0);
+        fs::write(&exe, file).unwrap();
+
+        let state = read_patch_state(&exe).unwrap();
+        assert_eq!(state.gate, Gate::Original);
+        assert_eq!(state.gate_va, TARGET_VA);
+        let out = switch_to_phoenix(&env);
+        assert!(out.ok, "lines: {:?}", out.lines);
+        assert_eq!(read_patch_state(&exe).unwrap().gate, Gate::Patched(1));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn missing_signature_and_unknown_legacy_refused() {
+        let (root, env, exe) = setup();
+        let legacy_off = 0x66c;
+        let mut file = fs::read(&exe).unwrap();
+        file[legacy_off..legacy_off + GATE_LEN].fill(0x90);
+        fs::write(&exe, file).unwrap();
+
+        let err = read_patch_state(&exe).unwrap_err();
+        assert!(err.contains("signature not found"), "{err}");
+        assert_eq!(friendly_error(&err), "Unrecognized client version");
+        let out = switch_to_phoenix(&env);
+        assert!(!out.ok);
+        assert_eq!(friendly_error(&out.lines.join("\n")), "Unrecognized client version");
         let _ = fs::remove_dir_all(root);
     }
 
